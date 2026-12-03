@@ -1,13 +1,20 @@
 from fastapi import FastAPI
+from app.config import settings
+
+print(
+    f"Loaded config -> APP_NAME={settings.APP_NAME!r}, "
+    f"ENVIRONMENT={settings.ENVIRONMENT!r}, "
+    f"ACCESS_TOKEN_EXPIRE_MINUTES={settings.ACCESS_TOKEN_EXPIRE_MINUTES}"
+)
 
 app = FastAPI(
-    title = "Authentication & Authorization API",
+    title = settings.APP_NAME,
     version = "0.1.0"
 )
 
 @app.get("/")
 def read_root() -> dict[str, str]:
-    return {"message": "Welcome to the Authentication & Authorization API"}
+    return {"message": f"Welcome to {settings.APP_NAME}"}
 
 @app.get("/health")
 def health_check() -> dict[str, str]:
