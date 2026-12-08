@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from app.config import settings
+from app.routes.auth import router as auth_router
 
 print(
     f"Loaded config -> APP_NAME={settings.APP_NAME!r}, "
@@ -11,6 +12,8 @@ app = FastAPI(
     title = settings.APP_NAME,
     version = "0.1.0"
 )
+
+app.include_router(auth_router)
 
 @app.get("/")
 def read_root() -> dict[str, str]:
