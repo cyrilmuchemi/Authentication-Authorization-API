@@ -4,7 +4,7 @@ from sqlalchemy import Boolean, DateTime, Integer, String, inspect, select
 from sqlalchemy.orm import Session
 from app.database import Base, engine
 from app.models.user import User
-
+from sqlalchemy.exc import IntegrityError
 
 @pytest.fixture
 def db_session() -> Generator[Session, None, None]:
@@ -63,3 +63,29 @@ def test_create_user_persists_fields_and_defaults(db_session: Session):
     assert fetched.hashed_password == sample_hash
     assert fetched.is_active is True
     assert fetched.created_at is not None
+
+def test_user_email_must_be_unique(db_session: Session):
+    first_user = User(
+        email="duplicate@yahoo.com",
+        hashed_password="$argon2id$v=19$m=65536,t=3,p=4$firsthashvalue",
+    )
+    db_session.add(first_user)
+    db_session.commit()
+
+    second_user = User(
+        email="duplicate@yahoo.com",
+        hashed_password="$argon2id$v=19$m=65536,t=3,p=4$secondhashvalue",
+    )
+    db_session.add(second_user)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+    persisted_users = db_session.scalars(
+        select(User).where(User.email == "duplicate@yahoo.com")
+    ).all()
+
+    assert len(persisted_users) == 1
+    assert persisted_users[0].id == first_user.id
