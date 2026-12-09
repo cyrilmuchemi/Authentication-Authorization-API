@@ -3,22 +3,10 @@ import pytest
 from sqlalchemy import Boolean, DateTime, Integer, String, inspect, select
 from sqlalchemy.orm import Session
 from app.database import Base, engine
+import app.models
 from app.models.user import User
 from sqlalchemy.exc import IntegrityError
 
-@pytest.fixture
-def db_session() -> Generator[Session, None, None]:
-    Base.metadata.create_all(bind=engine)
-    connection = engine.connect()
-    transaction = connection.begin()
-    session = Session(bind=connection, join_transaction_mode="create_savepoint")
-
-    try:
-        yield session
-    finally:
-        session.close()
-        transaction.rollback()
-        connection.close()
 
 def test_users_table_exists_and_columns_match():
     Base.metadata.create_all(bind=engine)

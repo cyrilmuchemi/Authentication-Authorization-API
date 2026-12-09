@@ -6,7 +6,8 @@ class Settings(BaseSettings):
     APP_NAME: str = "Authentication & Authorization API"
     ENVIRONMENT: Literal["development", "testing", "production"] = "development"
     JWT_SECRET_KEY: str
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     DATABASE_URL: str
 
     model_config = SettingsConfigDict(
