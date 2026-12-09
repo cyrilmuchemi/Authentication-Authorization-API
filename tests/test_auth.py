@@ -12,6 +12,8 @@ from app.main import app
 from app.models.user import User
 from app.services.password import verify_password
 from app.config import settings
+from app.models.refresh_token import RefreshToken
+from app.services.token import verify_refresh_token
 
 
 @pytest.fixture
@@ -138,6 +140,98 @@ def test_login_nonexistent_email_returns_401(client: TestClient):
         json={"email": "doesnotexist@example.com", "password": "AnyPassword123!"},
     )
     assert response.status_code == 401
+
+def test_login_success_returns_valid_token_pair(client: TestClient):
+    email = "loginpair@example.com"
+    password = "StrongLoginPassword123!"
+
+    register_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert register_res.status_code == 201
+    user_id = register_res.json()["id"]
+
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_res.status_code == 200
+
+    body = login_res.json()
+    assert body["token_type"] == "bearer"
+    assert isinstance(body["access_token"], str)
+    assert isinstance(body["refresh_token"], str)
+    assert len(body["access_token"]) > 0
+    assert len(body["refresh_token"]) > 0
+
+    decoded_access = jwt.decode(
+        body["access_token"],
+        settings.JWT_SECRET_KEY,
+        algorithms=["HS256"],
+    )
+    decoded_refresh = jwt.decode(
+        body["refresh_token"],
+        settings.JWT_SECRET_KEY,
+        algorithms=["HS256"],
+    )
+
+    assert decoded_access["sub"] == str(user_id)
+    assert decoded_refresh["sub"] == str(user_id)
+    assert decoded_access["type"] == "access"
+    assert decoded_refresh["type"] == "refresh"
+    assert "exp" in decoded_access
+    assert "exp" in decoded_refresh
+    assert "password" not in decoded_access
+    assert "password" not in decoded_refresh
+
+    me_with_refresh = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {body['refresh_token']}"},
+    )
+    assert me_with_refresh.status_code == 401
+    assert me_with_refresh.headers["www-authenticate"] == "Bearer"
+
+def test_login_persists_hashed_refresh_token_record(client: TestClient):
+    email = "persistedrefresh@example.com"
+    password = "StrongLoginPassword123!"
+
+    register_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert register_res.status_code == 201
+    user_id = register_res.json()["id"]
+
+    before_login = datetime.now(timezone.utc)
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    after_login = datetime.now(timezone.utc)
+    assert login_res.status_code == 200
+
+    raw_refresh_token = login_res.json()["refresh_token"]
+
+    override_db = next(app.dependency_overrides[get_db]())
+    stored_token = override_db.scalar(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    )
+
+    assert stored_token is not None
+    assert stored_token.user_id == user_id
+    assert stored_token.token_hash != raw_refresh_token
+    assert verify_refresh_token(raw_refresh_token, stored_token.token_hash) is True
+    assert stored_token.revoked is False
+    assert stored_token.created_at is not None
+
+    expected_min = before_login + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    expected_max = after_login + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    expires_at = stored_token.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    assert expected_min - timedelta(seconds=2) <= expires_at <= expected_max + timedelta(seconds=2)
 
 def test_get_me_without_token_returns_401(client: TestClient):
     response = client.get("/auth/me")

@@ -1,15 +1,18 @@
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user
 from app.dependencies.permisions import require_admin
 from app.models.user import User
-from app.schemas.user import TokenResponse, UserCreate, UserLogin, UserResponse
+from app.models.refresh_token import RefreshToken
+from app.schemas.user import TokenPairResponse, UserCreate, UserLogin, UserResponse
 from app.services.password import hash_password, verify_password
-from app.services.token import create_access_token
+from app.services.token import create_access_token, create_refresh_token, hash_refresh_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -49,11 +52,11 @@ def register_user(
     return new_user
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login", response_model=TokenPairResponse)
 def login_user(
     payload: UserLogin,
     db: Session = Depends(get_db),
-) -> TokenResponse:
+) -> TokenPairResponse:
     user = db.scalar(select(User).where(User.email == payload.email))
     if (
         user is None
@@ -64,9 +67,26 @@ def login_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
+    subject = {"sub": str(user.id)}
+    access_token = create_access_token(subject)
+    refresh_token = create_refresh_token(subject)
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        days = settings.REFRESH_TOKEN_EXPIRE_DAYS
+    )
+    refresh_token_record = RefreshToken(
+        user_id=user.id,
+        token_hash=hash_refresh_token(refresh_token),
+        expires_at=expires_at
+    )
 
-    access_token = create_access_token({"sub": str(user.id)})
-    return TokenResponse(access_token=access_token, token_type="bearer")
+    db.add(refresh_token_record)
+    db.commit()
+    
+    return TokenPairResponse(
+        access_token=access_token,
+        refresh_token=refresh_token, 
+        token_type="bearer"
+        )
 
 
 @router.get("/me", response_model=UserResponse)
