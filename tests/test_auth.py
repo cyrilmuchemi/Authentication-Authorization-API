@@ -1,5 +1,6 @@
 from collections.abc import Generator
 import jwt
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -137,3 +138,105 @@ def test_login_nonexistent_email_returns_401(client: TestClient):
         json={"email": "doesnotexist@example.com", "password": "AnyPassword123!"},
     )
     assert response.status_code == 401
+
+def test_get_me_without_token_returns_401(client: TestClient):
+    response = client.get("/auth/me")
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_get_me_with_malformed_token_returns_401(client: TestClient):
+    response = client.get(
+        "/auth/me",
+        headers={"Authorization": "Bearer not.a.valid.jwt"},
+    )
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_get_me_with_expired_token_returns_401(client: TestClient):
+    email = "expired@example.com"
+    password = "SecurePassword123!"
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    expired_payload = {
+        "sub": str(user_id),
+        "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
+    }
+    expired_token = jwt.encode(
+        expired_payload,
+        settings.JWT_SECRET_KEY,
+        algorithm="HS256",
+    )
+
+    response = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {expired_token}"},
+    )
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_get_me_with_valid_token_returns_current_user(client: TestClient):
+    email = "currentuser@example.com"
+    password = "SecurePassword123!"
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert reg_res.status_code == 201
+    registered_user = reg_res.json()
+
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+
+    me_res = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert me_res.status_code == 200
+    me_data = me_res.json()
+    assert me_data["id"] == registered_user["id"]
+    assert me_data["email"] == email
+    assert me_data["is_active"] is True
+    assert "hashed_password" not in me_data
+
+
+def test_get_me_inactive_user_returns_401(client: TestClient):
+    email = "inactive@example.com"
+    password = "SecurePassword123!"
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+
+    override_db = next(app.dependency_overrides[get_db]())
+    db_user = override_db.scalar(select(User).where(User.id == user_id))
+    assert db_user is not None
+    db_user.is_active = False
+    override_db.flush()
+
+    me_res = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert me_res.status_code == 401
+    assert me_res.headers["www-authenticate"] == "Bearer"

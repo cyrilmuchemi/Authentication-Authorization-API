@@ -19,3 +19,10 @@ def create_access_token(data: dict[str, Any]) -> str:
         settings.JWT_SECRET_KEY,
         algorithm=ALGORITHM
     )
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    return jwt.decode(
+        token,
+        settings.JWT_SECRET_KEY,
+        algorithms=[ALGORITHM]
+    )

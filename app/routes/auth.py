@@ -4,43 +4,68 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.dependencies.auth import get_current_user
 from app.models.user import User
 from app.schemas.user import TokenResponse, UserCreate, UserLogin, UserResponse
-from app.schemas.user import UserCreate, UserResponse
 from app.services.password import hash_password, verify_password
 from app.services.token import create_access_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
 
 @router.post(
     "/register",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
 )
-
-def register_user(payload: UserCreate, db: Session = Depends(get_db)) -> User:
+def register_user(
+    payload: UserCreate,
+    db: Session = Depends(get_db),
+) -> User:
     existing_user = db.scalar(select(User).where(User.email == payload.email))
     if existing_user is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is alredy registered")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already registered",
+        )
 
-    new_user = User(email=payload.email, hashed_password=hash_password(payload.password))
-
+    new_user = User(
+        email=payload.email,
+        hashed_password=hash_password(payload.password),
+    )
     db.add(new_user)
 
     try:
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered") from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already registered",
+        ) from exc
 
     db.refresh(new_user)
     return new_user
 
+
 @router.post("/login", response_model=TokenResponse)
-def login_user(payload: UserLogin, db: Session = Depends(get_db)) -> TokenResponse:
+def login_user(
+    payload: UserLogin,
+    db: Session = Depends(get_db),
+) -> TokenResponse:
     user = db.scalar(select(User).where(User.email == payload.email))
     if user is None or not verify_password(payload.password, user.hashed_password):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
 
     access_token = create_access_token({"sub": str(user.id)})
     return TokenResponse(access_token=access_token, token_type="bearer")
+
+
+@router.get("/me", response_model=UserResponse)
+def read_current_user(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    return current_user
