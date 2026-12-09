@@ -31,15 +31,17 @@ def test_users_table_exists_and_columns_match():
         "id",
         "email",
         "hashed_password",
+        "role",
         "is_active",
-        "created_at"
+        "created_at",
     }
-
     assert isinstance(columns["id"]["type"], Integer)
     assert isinstance(columns["email"]["type"], String)
     assert columns["email"]["nullable"] is False
     assert isinstance(columns["hashed_password"]["type"], String)
     assert columns["hashed_password"]["nullable"] is False
+    assert isinstance(columns["role"]["type"], String)
+    assert columns["role"]["nullable"] is False
     assert isinstance(columns["is_active"]["type"], Boolean)
     assert isinstance(columns["created_at"]["type"], DateTime)
 

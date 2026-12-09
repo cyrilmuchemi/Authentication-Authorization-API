@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies.auth import get_current_user
+from app.dependencies.permisions import require_admin
 from app.models.user import User
 from app.schemas.user import TokenResponse, UserCreate, UserLogin, UserResponse
 from app.services.password import hash_password, verify_password
@@ -54,7 +55,11 @@ def login_user(
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     user = db.scalar(select(User).where(User.email == payload.email))
-    if user is None or not verify_password(payload.password, user.hashed_password):
+    if (
+        user is None
+        or not user.is_active
+        or not verify_password(payload.password, user.hashed_password)
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -69,3 +74,10 @@ def read_current_user(
     current_user: User = Depends(get_current_user),
 ) -> User:
     return current_user
+
+@router.get("/admin")
+def read_admin_dashboard(admin_user: User = Depends(require_admin)) -> dict[str, int | str]:
+    return{
+        "message": "Welcome to the admin section",
+        "admin_id": admin_user.id
+    }

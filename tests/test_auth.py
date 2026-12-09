@@ -240,3 +240,81 @@ def test_get_me_inactive_user_returns_401(client: TestClient):
     )
     assert me_res.status_code == 401
     assert me_res.headers["www-authenticate"] == "Bearer"
+
+def test_register_defaults_role_to_user_and_ignores_role_input(client: TestClient):
+    response = client.post(
+        "/auth/register",
+        json={
+            "email": "rolecheck@example.com",
+            "password": "SecurePassword123!",
+            "role": "admin",
+        },
+    )
+    assert response.status_code == 201
+
+    user_id = response.json()["id"]
+    override_db = next(app.dependency_overrides[get_db]())
+    db_user = override_db.scalar(select(User).where(User.id == user_id))
+    assert db_user is not None
+    assert db_user.role == "user"
+
+
+def test_admin_endpoint_rejects_unauthenticated_request_with_401(client: TestClient):
+    response = client.get("/auth/admin")
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_admin_endpoint_rejects_normal_user_with_403(client: TestClient):
+    email = "normaluser@example.com"
+    password = "SecurePassword123!"
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert reg_res.status_code == 201
+
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+
+    admin_res = client.get(
+        "/auth/admin",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert admin_res.status_code == 403
+
+
+def test_admin_endpoint_allows_admin_user_with_200(client: TestClient):
+    email = "adminuser@example.com"
+    password = "SecurePassword123!"
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    override_db = next(app.dependency_overrides[get_db]())
+    db_user = override_db.scalar(select(User).where(User.id == user_id))
+    assert db_user is not None
+    db_user.role = "admin"
+    override_db.flush()
+
+    login_res = client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+
+    admin_res = client.get(
+        "/auth/admin",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert admin_res.status_code == 200
+    assert admin_res.json()["admin_id"] == user_id
+    assert "message" in admin_res.json()
