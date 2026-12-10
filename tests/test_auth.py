@@ -9,7 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, engine, get_db
 from app.main import app
+from app.models.password_reset_token import PasswordResetToken
 from app.models.user import User
+from app.routes.auth import GENERIC_FORGOT_PASSWORD_MESSAGE
 from app.services.password import verify_password
 from app.config import settings
 from app.models.refresh_token import RefreshToken
@@ -620,3 +622,457 @@ def test_refresh_reusing_old_token_returns_401_and_new_token_succeeds(client: Te
     assert use_new_res.status_code == 200
     assert use_new_res.json()["token_type"] == "bearer"
     assert isinstance(use_new_res.json()["access_token"], str)
+
+def test_logout_revokes_token_and_blocks_reuse(client: TestClient):
+    _, tokens = _register_and_login(client, "logout_success@example.com")
+    refresh_token = tokens["refresh_token"]
+    access_token = tokens["access_token"]
+    token_hash = hash_refresh_token(refresh_token)
+
+    logout_res = client.post(
+        "/auth/logout",
+        json={"refresh_token": refresh_token},
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    assert logout_res.status_code == 200
+
+    override_db = next(app.dependency_overrides[get_db]())
+    record = override_db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+    )
+    assert record is not None
+    assert record.revoked is True
+
+    refresh_after_logout = client.post(
+        "/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert refresh_after_logout.status_code == 401
+
+
+def test_logout_rejects_malformed_token(client: TestClient):
+    _, tokens = _register_and_login(client, "logout_malformed@example.com")
+
+    res = client.post(
+        "/auth/logout",
+        json={"refresh_token": "not.a.valid.jwt"},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 401
+
+
+def test_logout_rejects_access_token(client: TestClient):
+    _, tokens = _register_and_login(client, "logout_access@example.com")
+
+    res = client.post(
+        "/auth/logout",
+        json={"refresh_token": tokens["access_token"]},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 401
+
+
+def test_logout_rejects_expired_refresh_token(client: TestClient):
+    user_id, tokens = _register_and_login(client, "logout_expired@example.com")
+    expired_refresh = jwt.encode(
+        {
+            "sub": str(user_id),
+            "type": "refresh",
+            "jti": "logout-expired-token",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
+        },
+        settings.JWT_SECRET_KEY,
+        algorithm="HS256",
+    )
+
+    res = client.post(
+        "/auth/logout",
+        json={"refresh_token": expired_refresh},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 401
+
+
+def test_logout_rejects_token_without_database_record(client: TestClient):
+    user_id, tokens = _register_and_login(client, "logout_missing_db@example.com")
+    unpersisted_refresh = jwt.encode(
+        {
+            "sub": str(user_id),
+            "type": "refresh",
+            "jti": "logout-unpersisted-token",
+            "exp": datetime.now(timezone.utc) + timedelta(days=30),
+        },
+        settings.JWT_SECRET_KEY,
+        algorithm="HS256",
+    )
+
+    res = client.post(
+        "/auth/logout",
+        json={"refresh_token": unpersisted_refresh},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 401
+
+def test_logout_rejects_already_revoked_token(client: TestClient):
+    _, tokens = _register_and_login(client, "logout_already_revoked@example.com")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    first_logout = client.post(
+        "/auth/logout",
+        json={"refresh_token": tokens["refresh_token"]},
+        headers=headers,
+    )
+    assert first_logout.status_code == 200
+
+    second_logout = client.post(
+        "/auth/logout",
+        json={"refresh_token": tokens["refresh_token"]},
+        headers=headers,
+    )
+    assert second_logout.status_code == 401
+
+def test_logout_rejects_another_users_refresh_token(client: TestClient):
+    _, user_a_tokens = _register_and_login(client, "logout_user_a@example.com")
+    _, user_b_tokens = _register_and_login(client, "logout_user_b@example.com")
+
+    token_hash = hash_refresh_token(user_a_tokens["refresh_token"])
+
+    res = client.post(
+        "/auth/logout",
+        json={"refresh_token": user_a_tokens["refresh_token"]},
+        headers={"Authorization": f"Bearer {user_b_tokens['access_token']}"},
+    )
+    assert res.status_code == 401
+
+    override_db = next(app.dependency_overrides[get_db]())
+    record = override_db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+    )
+    assert record is not None
+    assert record.revoked is False
+
+def _create_refresh_session_record(
+    db: Session,
+    user_id: int,
+    jti: str,
+    revoked: bool = False,
+) -> tuple[str, RefreshToken]:
+    raw_token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "type": "refresh",
+            "jti": jti,
+            "exp": datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        },
+        settings.JWT_SECRET_KEY,
+        algorithm="HS256",
+    )
+    record = RefreshToken(
+        user_id=user_id,
+        token_hash=hash_refresh_token(raw_token),
+        expires_at=datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        revoked=revoked,
+    )
+    db.add(record)
+    db.flush()
+    return raw_token, record
+
+def test_logout_all_revokes_active_sessions_and_blocks_refresh(client: TestClient):
+    user_id, initial_tokens = _register_and_login(client, "logout_all_active@example.com")
+    override_db = next(app.dependency_overrides[get_db]())
+
+    token_2, _ = _create_refresh_session_record(override_db, user_id, "session-2", revoked=False)
+    token_3, _ = _create_refresh_session_record(override_db, user_id, "session-3", revoked=False)
+    pre_revoked_token, _ = _create_refresh_session_record(override_db, user_id, "session-already-revoked", revoked=True)
+    override_db.commit()
+
+    headers = {"Authorization": f"Bearer {initial_tokens['access_token']}"}
+    res = client.post("/auth/logout-all", headers=headers)
+    assert res.status_code == 200
+    assert res.json() == {
+        "message": "All sessions logged out successfully",
+        "sessions_revoked": 3,
+    }
+
+    records = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    ).all()
+    assert len(records) == 4
+    assert all(r.revoked is True for r in records)
+
+    for tok in (initial_tokens["refresh_token"], token_2, token_3, pre_revoked_token):
+        refresh_res = client.post("/auth/refresh", json={"refresh_token": tok})
+        assert refresh_res.status_code == 401
+
+    second_logout_all = client.post("/auth/logout-all", headers=headers)
+    assert second_logout_all.status_code == 200
+    assert second_logout_all.json()["sessions_revoked"] == 0
+
+def test_logout_all_with_no_active_sessions_returns_zero(client: TestClient):
+    user_id, tokens = _register_and_login(client, "logout_all_none@example.com")
+    override_db = next(app.dependency_overrides[get_db]())
+
+    existing = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    ).all()
+    for rec in existing:
+        rec.revoked = True
+    override_db.commit()
+
+    res = client.post(
+        "/auth/logout-all",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 200
+    assert res.json() == {
+        "message": "All sessions logged out successfully",
+        "sessions_revoked": 0,
+    }
+
+def test_logout_all_does_not_revoke_other_users_sessions(client: TestClient):
+    user_a_id, user_a_tokens = _register_and_login(client, "logout_all_user_a@example.com")
+    user_b_id, user_b_tokens = _register_and_login(client, "logout_all_user_b@example.com")
+
+    res = client.post(
+        "/auth/logout-all",
+        headers={"Authorization": f"Bearer {user_a_tokens['access_token']}"},
+    )
+    assert res.status_code == 200
+    assert res.json()["sessions_revoked"] == 1
+
+    override_db = next(app.dependency_overrides[get_db]())
+    user_a_records = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_a_id)
+    ).all()
+    assert all(r.revoked is True for r in user_a_records)
+
+    user_b_records = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_b_id)
+    ).all()
+    assert len(user_b_records) == 1
+    assert user_b_records[0].revoked is False
+
+    refresh_b_res = client.post(
+        "/auth/refresh",
+        json={"refresh_token": user_b_tokens["refresh_token"]},
+    )
+    assert refresh_b_res.status_code == 200
+
+def test_logout_all_rejects_unauthenticated_request_with_401(client: TestClient):
+    res = client.post("/auth/logout-all")
+    assert res.status_code == 401
+
+def test_change_password_success_revokes_tokens_and_updates_login(client: TestClient):
+    old_password = "OldPassword123!"
+    new_password = "NewPassword456!"
+    user_id, initial_tokens = _register_and_login(
+        client,
+        "changepw_success@example.com",
+        password=old_password,
+    )
+
+    override_db = next(app.dependency_overrides[get_db]())
+    second_refresh_token, _ = _create_refresh_session_record(
+        override_db,
+        user_id,
+        "changepw-extra-session",
+        revoked=False,
+    )
+    override_db.commit()
+
+    res = client.post(
+        "/auth/change-password",
+        json={"current_password": old_password, "new_password": new_password},
+        headers={"Authorization": f"Bearer {initial_tokens['access_token']}"},
+    )
+    assert res.status_code == 200
+
+    records = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    ).all()
+    assert len(records) == 2
+    assert all(r.revoked is True for r in records)
+
+    for old_rt in (initial_tokens["refresh_token"], second_refresh_token):
+        refresh_res = client.post("/auth/refresh", json={"refresh_token": old_rt})
+        assert refresh_res.status_code == 401
+
+    old_login_res = client.post(
+        "/auth/login",
+        json={"email": "changepw_success@example.com", "password": old_password},
+    )
+    assert old_login_res.status_code == 401
+
+    new_login_res = client.post(
+        "/auth/login",
+        json={"email": "changepw_success@example.com", "password": new_password},
+    )
+    assert new_login_res.status_code == 200
+
+
+def test_change_password_rejects_incorrect_current_password_with_400(client: TestClient):
+    _, tokens = _register_and_login(
+        client,
+        "changepw_wrong_curr@example.com",
+        password="ValidPassword123!",
+    )
+
+    res = client.post(
+        "/auth/change-password",
+        json={"current_password": "WrongPassword123!", "new_password": "NewPassword456!"},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 400
+
+
+def test_change_password_rejects_short_new_password_with_422(client: TestClient):
+    _, tokens = _register_and_login(
+        client,
+        "changepw_short_new@example.com",
+        password="ValidPassword123!",
+    )
+
+    res = client.post(
+        "/auth/change-password",
+        json={"current_password": "ValidPassword123!", "new_password": "short7!"},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 422
+
+
+def test_change_password_rejects_same_password_with_400(client: TestClient):
+    password = "SamePassword123!"
+    _, tokens = _register_and_login(
+        client,
+        "changepw_same@example.com",
+        password=password,
+    )
+
+    res = client.post(
+        "/auth/change-password",
+        json={"current_password": password, "new_password": password},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert res.status_code == 400
+
+
+def test_change_password_rejects_unauthenticated_with_401(client: TestClient):
+    res = client.post(
+        "/auth/change-password",
+        json={"current_password": "ValidPassword123!", "new_password": "NewPassword456!"},
+    )
+    assert res.status_code == 401
+
+def test_forgot_password_existing_active_user_creates_hashed_token_with_15m_expiry(
+    client: TestClient,
+):
+    email = "forgot_active@example.com"
+    password = "StrongPassword123!"
+    reg_res = client.post("/auth/register", json={"email": email, "password": password})
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    before = datetime.now(timezone.utc)
+    res = client.post("/auth/forgot-password", json={"email": email})
+    after = datetime.now(timezone.utc)
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body == {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+    assert "token" not in body
+    assert "reset_token" not in body
+
+    override_db = next(app.dependency_overrides[get_db]())
+    records = override_db.scalars(
+        select(PasswordResetToken).where(PasswordResetToken.user_id == user_id)
+    ).all()
+    assert len(records) == 1
+
+    record = records[0]
+    assert record.used is False
+    assert isinstance(record.token_hash, str)
+    assert len(record.token_hash) == 64
+
+    expires_at = record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    min_exp = before + timedelta(minutes=15) - timedelta(seconds=2)
+    max_exp = after + timedelta(minutes=15) + timedelta(seconds=2)
+    assert min_exp <= expires_at <= max_exp
+
+
+def test_forgot_password_nonexistent_email_returns_generic_response_without_record(
+    client: TestClient,
+):
+    res = client.post(
+        "/auth/forgot-password",
+        json={"email": "does_not_exist_anywhere@example.com"},
+    )
+    assert res.status_code == 200
+    assert res.json() == {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+
+    override_db = next(app.dependency_overrides[get_db]())
+    all_tokens = override_db.scalars(select(PasswordResetToken)).all()
+    assert all_tokens == []
+
+
+def test_forgot_password_inactive_user_returns_generic_response_without_record(
+    client: TestClient,
+):
+    email = "forgot_inactive@example.com"
+    password = "StrongPassword123!"
+    reg_res = client.post("/auth/register", json={"email": email, "password": password})
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    override_db = next(app.dependency_overrides[get_db]())
+    user = override_db.scalar(select(User).where(User.id == user_id))
+    assert user is not None
+    user.is_active = False
+    override_db.commit()
+
+    res = client.post("/auth/forgot-password", json={"email": email})
+    assert res.status_code == 200
+    assert res.json() == {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+
+    records = override_db.scalars(
+        select(PasswordResetToken).where(PasswordResetToken.user_id == user_id)
+    ).all()
+    assert records == []
+
+def test_forgot_password_invalid_email_returns_422(client: TestClient):
+    res = client.post("/auth/forgot-password", json={"email": "not-an-email"})
+    assert res.status_code == 422
+
+
+def test_forgot_password_repeated_requests_invalidate_previous_and_keep_latest_unused(
+    client: TestClient,
+):
+    email = "forgot_repeat@example.com"
+    password = "StrongPassword123!"
+    reg_res = client.post("/auth/register", json={"email": email, "password": password})
+    assert reg_res.status_code == 201
+    user_id = reg_res.json()["id"]
+
+    first_res = client.post("/auth/forgot-password", json={"email": email})
+    assert first_res.status_code == 200
+    assert first_res.json() == {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+
+    second_res = client.post("/auth/forgot-password", json={"email": email})
+    assert second_res.status_code == 200
+    assert second_res.json() == {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+
+    override_db = next(app.dependency_overrides[get_db]())
+    records = override_db.scalars(
+        select(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user_id)
+        .order_by(PasswordResetToken.id.asc())
+    ).all()
+
+    assert len(records) == 2
+    first_record, second_record = records[0], records[1]
+
+    assert first_record.used is True
+    assert second_record.used is False
+    assert first_record.token_hash != second_record.token_hash
