@@ -21,6 +21,7 @@ def test_users_table_exists_and_columns_match():
         "hashed_password",
         "role",
         "is_active",
+        "is_verified",
         "created_at",
     }
     assert isinstance(columns["id"]["type"], Integer)
