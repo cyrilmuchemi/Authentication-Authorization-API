@@ -15,7 +15,13 @@ from app.routes.auth import GENERIC_FORGOT_PASSWORD_MESSAGE
 from app.services.password import verify_password
 from app.config import settings
 from app.models.refresh_token import RefreshToken
+from app.models.password_reset_token import PasswordResetToken
 from app.services.token import verify_refresh_token, create_access_token, hash_refresh_token
+from app.services.password_reset import (
+    generate_password_reset_token,
+    get_password_reset_expiry,
+    hash_password_reset_token,
+)
 
 
 @pytest.fixture
@@ -1076,3 +1082,229 @@ def test_forgot_password_repeated_requests_invalidate_previous_and_keep_latest_u
     assert first_record.used is True
     assert second_record.used is False
     assert first_record.token_hash != second_record.token_hash
+
+def test_reset_password_success_updates_password_consumes_token_and_revokes_sessions(
+    client: TestClient,
+):
+    email = "reset_success@example.com"
+    old_password = "OldPassword123!"
+    new_password = "NewResetPassword456!"
+
+    user_id, initial_tokens = _register_and_login(
+        client,
+        email,
+        password=old_password,
+    )
+    override_db = next(app.dependency_overrides[get_db]())
+    extra_refresh_token, _ = _create_refresh_session_record(
+        override_db,
+        user_id,
+        "reset-extra-session",
+        revoked=False,
+    )
+
+    raw_token = generate_password_reset_token()
+    reset_record = PasswordResetToken(
+        user_id=user_id,
+        token_hash=hash_password_reset_token(raw_token),
+        expires_at=get_password_reset_expiry(),
+        used=False,
+    )
+    override_db.add(reset_record)
+    override_db.commit()
+
+    res = client.post(
+        "/auth/reset-password",
+        json={"token": raw_token, "new_password": new_password},
+    )
+    assert res.status_code == 200
+
+    override_db.expire_all()
+    updated_record = override_db.scalar(
+        select(PasswordResetToken).where(PasswordResetToken.id == reset_record.id)
+    )
+    assert updated_record is not None
+    assert updated_record.used is True
+
+    refresh_records = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    ).all()
+    assert len(refresh_records) == 2
+    assert all(r.revoked is True for r in refresh_records)
+
+    for rt in (initial_tokens["refresh_token"], extra_refresh_token):
+        refresh_res = client.post("/auth/refresh", json={"refresh_token": rt})
+        assert refresh_res.status_code == 401
+
+    old_login = client.post("/auth/login", json={"email": email, "password": old_password})
+    assert old_login.status_code == 401
+
+    new_login = client.post("/auth/login", json={"email": email, "password": new_password})
+    assert new_login.status_code == 200
+
+
+def test_reset_password_rejects_reused_already_used_expired_and_invalid_tokens(
+    client: TestClient,
+):
+    email = "reset_invalid_cases@example.com"
+    password = "InitialPassword123!"
+    user_id, _ = _register_and_login(client, email, password=password)
+    override_db = next(app.dependency_overrides[get_db]())
+
+    # 1. Valid token used once, then reused
+    reusable_raw = generate_password_reset_token()
+    override_db.add(
+        PasswordResetToken(
+            user_id=user_id,
+            token_hash=hash_password_reset_token(reusable_raw),
+            expires_at=get_password_reset_expiry(),
+            used=False,
+        )
+    )
+
+    # 2. Already-used token
+    already_used_raw = generate_password_reset_token()
+    override_db.add(
+        PasswordResetToken(
+            user_id=user_id,
+            token_hash=hash_password_reset_token(already_used_raw),
+            expires_at=get_password_reset_expiry(),
+            used=True,
+        )
+    )
+
+    # 3. Expired token
+    expired_raw = generate_password_reset_token()
+    override_db.add(
+        PasswordResetToken(
+            user_id=user_id,
+            token_hash=hash_password_reset_token(expired_raw),
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            used=False,
+        )
+    )
+    override_db.commit()
+
+    first_use = client.post(
+        "/auth/reset-password",
+        json={"token": reusable_raw, "new_password": "UpdatedPassword123!"},
+    )
+    assert first_use.status_code == 200
+
+    reuse_res = client.post(
+        "/auth/reset-password",
+        json={"token": reusable_raw, "new_password": "AnotherPassword123!"},
+    )
+    assert reuse_res.status_code in (400, 401)
+
+    used_res = client.post(
+        "/auth/reset-password",
+        json={"token": already_used_raw, "new_password": "AnotherPassword123!"},
+    )
+    assert used_res.status_code in (400, 401)
+
+    expired_res = client.post(
+        "/auth/reset-password",
+        json={"token": expired_raw, "new_password": "AnotherPassword123!"},
+    )
+    assert expired_res.status_code in (400, 401)
+
+    invalid_res = client.post(
+        "/auth/reset-password",
+        json={"token": "completely-bogus-reset-token", "new_password": "AnotherPassword123!"},
+    )
+    assert invalid_res.status_code in (400, 401)
+
+
+def test_reset_password_rejects_inactive_user(client: TestClient):
+    email = "reset_inactive@example.com"
+    password = "ActivePassword123!"
+    user_id, _ = _register_and_login(client, email, password=password)
+    override_db = next(app.dependency_overrides[get_db]())
+
+    user = override_db.scalar(select(User).where(User.id == user_id))
+    assert user is not None
+    user.is_active = False
+
+    raw_token = generate_password_reset_token()
+    override_db.add(
+        PasswordResetToken(
+            user_id=user_id,
+            token_hash=hash_password_reset_token(raw_token),
+            expires_at=get_password_reset_expiry(),
+            used=False,
+        )
+    )
+    override_db.commit()
+
+    res = client.post(
+        "/auth/reset-password",
+        json={"token": raw_token, "new_password": "NewPassword123!"},
+    )
+    assert res.status_code in (400, 401)
+
+
+def test_reset_password_validation_errors_return_422(client: TestClient):
+    short_pw_res = client.post(
+        "/auth/reset-password",
+        json={"token": "some-token", "new_password": "short7!"},
+    )
+    assert short_pw_res.status_code == 422
+
+    missing_token_res = client.post(
+        "/auth/reset-password",
+        json={"new_password": "ValidNewPassword123!"},
+    )
+    assert missing_token_res.status_code == 422
+
+
+def test_reset_password_rolls_back_all_changes_on_commit_failure(
+    client: TestClient,
+    monkeypatch,
+):
+    email = "reset_rollback@example.com"
+    old_password = "OriginalPassword123!"
+    new_password = "FailedResetPassword456!"
+
+    user_id, _ = _register_and_login(client, email, password=old_password)
+    override_db = next(app.dependency_overrides[get_db]())
+
+    user = override_db.scalar(select(User).where(User.id == user_id))
+    assert user is not None
+    original_hash = user.hashed_password
+
+    raw_token = generate_password_reset_token()
+    reset_record = PasswordResetToken(
+        user_id=user_id,
+        token_hash=hash_password_reset_token(raw_token),
+        expires_at=get_password_reset_expiry(),
+        used=False,
+    )
+    override_db.add(reset_record)
+    override_db.commit()
+
+    def failing_commit():
+        raise RuntimeError("Simulated database commit failure")
+
+    monkeypatch.setattr(override_db, "commit", failing_commit)
+
+    with pytest.raises(RuntimeError, match="Simulated database commit failure"):
+        client.post(
+            "/auth/reset-password",
+            json={"token": raw_token, "new_password": new_password},
+        )
+
+    override_db.expire_all()
+    refreshed_user = override_db.scalar(select(User).where(User.id == user_id))
+    refreshed_reset = override_db.scalar(
+        select(PasswordResetToken).where(PasswordResetToken.id == reset_record.id)
+    )
+    refreshed_tokens = override_db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id)
+    ).all()
+
+    assert refreshed_user is not None
+    assert refreshed_user.hashed_password == original_hash
+    assert refreshed_reset is not None
+    assert refreshed_reset.used is False
+    assert all(rt.revoked is False for rt in refreshed_tokens)

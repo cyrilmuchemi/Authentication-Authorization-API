@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from jwt.exceptions import InvalidTokenError
 
 from app.models.password_reset_token import PasswordResetToken
-from app.schemas.user import ForgotPasswordRequest, PasswordChangeRequest
+from app.schemas.user import ForgotPasswordRequest, PasswordChangeRequest, ResetPasswordRequest
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user
@@ -328,3 +328,53 @@ def forgot_password(
             raise
 
     return {"message": GENERIC_FORGOT_PASSWORD_MESSAGE}
+
+@router.post("/reset-password", status_code=status.HTTP_200_OK)
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    invalid_token_error = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Invalid or expired reset token",
+    )
+
+    token_hash = hash_password_reset_token(payload.token)
+    reset_record = db.scalar(
+        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+    )
+
+    if reset_record is None or reset_record.used:
+        raise invalid_token_error
+
+    now = datetime.now(timezone.utc)
+    expires_at = reset_record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        raise invalid_token_error
+
+    user = db.scalar(select(User).where(User.id == reset_record.user_id))
+    if user is None or not user.is_active:
+        raise invalid_token_error
+
+    user.hashed_password = hash_password(payload.new_password)
+    reset_record.used = True
+
+    revoke_tokens_stmt = (
+        update(RefreshToken)
+        .where(
+            RefreshToken.user_id == user.id,
+            RefreshToken.revoked.is_(False),
+        )
+        .values(revoked=True)
+    )
+
+    try:
+        db.execute(revoke_tokens_stmt)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {"message": "Password reset successful"}
