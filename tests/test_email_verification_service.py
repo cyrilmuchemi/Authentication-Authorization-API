@@ -34,6 +34,7 @@ def db_session() -> Session:
     finally:
         session.close()
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
 
 
 def _create_user(
@@ -69,8 +70,25 @@ def test_create_token_returns_raw_string_and_stores_only_hash(db_session: Sessio
     assert stored is not None
     assert stored.token_hash == hash_email_verification_token(raw_token)
     assert stored.token_hash != raw_token
-    assert raw_token not in {stored.token_hash}
     assert stored.used is False
+
+
+def test_create_token_rolls_back_on_commit_failure(db_session: Session, monkeypatch):
+    user = _create_user(db_session, email="create_rollback@example.com")
+
+    def failing_commit():
+        raise RuntimeError("Simulated DB commit failure during token creation")
+
+    monkeypatch.setattr(db_session, "commit", failing_commit)
+
+    with pytest.raises(RuntimeError, match="Simulated DB commit failure during token creation"):
+        create_email_verification_token(db_session, user)
+
+    db_session.expire_all()
+    tokens = db_session.scalars(
+        select(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id)
+    ).all()
+    assert tokens == []
 
 
 def test_verify_valid_token_succeeds_marks_user_verified_and_blocks_reuse(
@@ -90,8 +108,28 @@ def test_verify_valid_token_succeeds_marks_user_verified_and_blocks_reuse(
     assert stored is not None
     assert stored.used is True
 
-    # Reusing the same token must fail
     assert verify_email_token(db_session, raw_token) is False
+
+
+def test_verify_rejects_inactive_user(db_session: Session):
+    user = _create_user(
+        db_session,
+        email="inactive_verify@example.com",
+        is_active=False,
+        is_verified=False,
+    )
+    raw_token = create_email_verification_token(db_session, user)
+
+    assert verify_email_token(db_session, raw_token) is False
+
+    db_session.refresh(user)
+    assert user.is_verified is False
+
+    stored = db_session.scalar(
+        select(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id)
+    )
+    assert stored is not None
+    assert stored.used is False
 
 
 def test_verify_rejects_invalid_token(db_session: Session):

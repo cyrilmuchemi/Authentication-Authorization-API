@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, update
@@ -7,7 +8,7 @@ from sqlalchemy.orm import Session
 from jwt.exceptions import InvalidTokenError
 
 from app.models.password_reset_token import PasswordResetToken
-from app.schemas.user import ForgotPasswordRequest, PasswordChangeRequest, ResetPasswordRequest
+from app.schemas.user import ForgotPasswordRequest, PasswordChangeRequest, ResetPasswordRequest, VerifyEmailRequest
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user
@@ -15,6 +16,7 @@ from app.dependencies.permisions import require_admin
 from app.models.user import User
 from app.models.refresh_token import RefreshToken
 from app.schemas.user import TokenPairResponse, UserCreate, UserLogin, UserResponse, RefreshTokenRequest, PasswordChangeRequest
+from app.services.email_verification_service import create_email_verification_token, verify_email_token
 from app.services.password import hash_password, verify_password
 from app.services.password_reset import generate_password_reset_token, get_password_reset_expiry, hash_password_reset_token
 from app.services.token import create_access_token, create_refresh_token, hash_refresh_token, decode_token
@@ -23,6 +25,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 GENERIC_FORGOT_PASSWORD_MESSAGE = (
     "If an account with that email exists, a password reset token has been generated."
 )
+
+logger = logging.getLogger(__name__)
 
 
 @router.post(
@@ -378,3 +382,42 @@ def reset_password(
         raise
 
     return {"message": "Password reset successful"}
+
+@router.post("/verify-email/request", status_code=status.HTTP_200_OK)
+def request_email_verification(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email address is already verified.",
+        )
+
+    raw_token = create_email_verification_token(db, current_user)
+
+    logger.info(
+        "Simulated verification email queued for user_id=%s (%s)",
+        current_user.id,
+        current_user.email,
+    )
+    _ = raw_token
+
+    return {
+        "message": "If your account is unverified, a verification email has been sent."
+    }
+
+
+@router.post("/verify-email", status_code=status.HTTP_200_OK)
+def verify_email(
+    payload: VerifyEmailRequest,
+    db: Session = Depends(get_db),
+):
+    verified = verify_email_token(db, payload.token)
+    if not verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, expired, or already used verification token.",
+        )
+
+    return {"message": "Email address verified successfully."}
